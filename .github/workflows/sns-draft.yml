@@ -1,0 +1,135 @@
+name: Reusable Slack Notify (SNS Draft)
+
+on:
+  workflow_call:
+    inputs:
+      project_name:
+        required: false
+        type: string
+        default: ""
+      project_description:
+        required: false
+        type: string
+        default: ""
+      post_char_limit:
+        required: false
+        type: string
+        default: "100"
+      enable_threads:
+        required: false
+        type: string
+        default: "true"
+      gemini_model:
+        required: false
+        type: string
+        default: "gemini-2.5-flash"
+    secrets:
+      GEMINI_API_KEY:
+        required: false
+      SLACK_WEBHOOK_URL:
+        required: false
+      COMMON_WORKFLOW_TRIGGER_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event.deleted != true
+    steps:
+      - name: Check secrets
+        id: check_secrets
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -n "${GEMINI_API_KEY}" ] && [ -n "${SLACK_WEBHOOK_URL}" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      # Publicリポジトリかつキー未設定の場合、sync-secrets.yml を起動して自動リトライを依頼する
+      - name: Auto-provision secrets and schedule retry
+        if: steps.check_secrets.outputs.enabled == 'false' && !github.event.repository.private
+        env:
+          GH_TOKEN: ${{ secrets.COMMON_WORKFLOW_TRIGGER_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          TARGET_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if [ -n "${GH_TOKEN}" ]; then
+            echo "::notice::Secretsが未登録のため、自動登録と再実行をリクエストします..."
+            gh workflow run sync-secrets.yml \
+              --repo "${OWNER}/common-workflows" \
+              -f target_repo="${TARGET_REPO}" \
+              -f retry_run_id="${RUN_ID}"
+          else
+            echo "::notice::Secrets未設定のためスキップします（1日1回の定期同期後に有効になります）。"
+          fi
+
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        if: steps.check_secrets.outputs.enabled == 'true'
+        with:
+          path: target-repo
+          fetch-depth: 0
+
+      - name: Checkout common-workflows
+        uses: actions/checkout@v4
+        if: steps.check_secrets.outputs.enabled == 'true'
+        with:
+          repository: ${{ github.repository_owner }}/common-workflows
+          path: common-repo
+
+      - name: Set up Python
+        if: steps.check_secrets.outputs.enabled == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        if: steps.check_secrets.outputs.enabled == 'true'
+        run: pip install google-genai
+
+      - name: Collect commit messages
+        if: steps.check_secrets.outputs.enabled == 'true'
+        working-directory: target-repo
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/commits.txt"
+          : > "${OUT}"
+          if [ "${EVENT_NAME}" = "push" ]; then
+            if [ "${BEFORE}" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              git log --format='%h%x09%s' "${BEFORE}..${AFTER}" > "${OUT}" || true
+            else
+              git log --format='%h%x09%s' -n 20 "${AFTER}" > "${OUT}" || true
+            fi
+          else
+            git log --format='%h%x09%s' -n 10 > "${OUT}" || true
+          fi
+          echo "collected commits:"
+          cat "${OUT}"
+
+      - name: Generate draft and send to Slack
+        if: steps.check_secrets.outputs.enabled == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GEMINI_MODEL: ${{ inputs.gemini_model }}
+          COMMITS_FILE: ${{ runner.temp }}/commits.txt
+          REPO_URL: ${{ !github.event.repository.private && format('{0}/{1}', github.server_url, github.repository) || '' }}
+          REF_NAME: ${{ github.ref_name }}
+          PROJECT_NAME: ${{ inputs.project_name || github.event.repository.name }}
+          PROJECT_DESCRIPTION: ${{ inputs.project_description }}
+          POST_CHAR_LIMIT: ${{ inputs.post_char_limit }}
+          ENABLE_THREADS: ${{ inputs.enable_threads }}
+        run: python common-repo/scripts/slack_notify.py
