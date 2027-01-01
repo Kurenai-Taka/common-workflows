@@ -132,4 +132,4 @@ jobs:
           PROJECT_DESCRIPTION: ${{ inputs.project_description }}
           POST_CHAR_LIMIT: ${{ inputs.post_char_limit }}
           ENABLE_THREADS: ${{ inputs.enable_threads }}
-        run: python common-repo/scripts/slack_notify.py
+        run: python common-repo/.github/scripts/slack_notify.py
